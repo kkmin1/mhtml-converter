@@ -830,9 +830,11 @@ function detectPlatform(doc) {
     return { id: 'dcinside', label: '디시인사이드', isBoard: true, extract: extractDcinside };
   }
 
+  const chatGptMessages = doc.querySelectorAll('[data-message-author-role]').length;
+  const geminiMessages = doc.querySelectorAll('user-query').length * 5 + doc.querySelectorAll('message-content').length * 4;
   return [
-    { id: 'gpt', label: 'ChatGPT', extract: extractChatGPT, score: doc.querySelectorAll('[data-message-author-role]').length * 5 + doc.querySelectorAll('.markdown').length },
-    { id: 'gemini', label: 'Gemini', extract: extractGemini, score: doc.querySelectorAll('user-query').length * 5 + doc.querySelectorAll('message-content').length * 4 + doc.querySelectorAll('[data-math]').length },
+    { id: 'gpt', label: 'ChatGPT', extract: extractChatGPT, score: chatGptMessages && chatGptMessages * 5 + doc.querySelectorAll('.markdown').length },
+    { id: 'gemini', label: 'Gemini', extract: extractGemini, score: geminiMessages && geminiMessages + doc.querySelectorAll('[data-math]').length },
     { id: 'grok', label: 'Grok', extract: extractGrok, score: scoreGrokDocument(doc) },
     { id: 'deepseek', label: 'DeepSeek', extract: extractDeepSeek, score: scoreDeepSeekDocument(doc) },
     { id: 'pgr21', label: 'PGR21', isBoard: true, extract: extractPgr21, score: scorePgr21Document(doc) },
@@ -845,6 +847,7 @@ const COMMON_NOISE = new Set(['script', 'style', 'button', 'svg', 'form', 'audio
 function scoreGrokDocument(doc) {
   const legacyMessages = doc.querySelectorAll('.r-imh66m').length;
   const modernMessages = getModernGrokMessageNodes(doc).length;
+  if (!legacyMessages && !modernMessages) return 0;
   const markdownBlocks = doc.querySelectorAll('.response-content-markdown').length;
   const messageBubbles = doc.querySelectorAll('.message-bubble').length;
   const roleHints = doc.querySelectorAll('[id^="response-"].items-start, [id^="response-"].items-end').length;
@@ -928,6 +931,7 @@ function extractGrok(doc) {
 
 function scoreDeepSeekDocument(doc) {
   const messages = doc.querySelectorAll('.ds-message').length;
+  if (!messages) return 0;
   const answers = doc.querySelectorAll('.ds-markdown.ds-assistant-message-main-content').length;
   const markdownBlocks = doc.querySelectorAll('.ds-markdown').length;
   return (messages * 5) + (answers * 5) + markdownBlocks;
@@ -1053,10 +1057,70 @@ function extractDcinside(doc) {
   return turns;
 }
 
+const WEBPAGE_NOISE = [
+  'script, style, template, noscript, iframe, svg, audio, video, form, button, input, textarea, [hidden]',
+  'nav, footer, aside:not([role="note"], .admonition, .callout), [role="navigation"], [role="banner"], [role="contentinfo"], [role="complementary"], [role="search"]',
+  '.site-header, .site-footer, .site-nav, .navbar, .sidebar, #sidebar, .breadcrumb, .breadcrumbs, .pagination',
+  '.ad, .ads, .advertisement, .ad-container, .ad-banner, .ad-slot, .adsbygoogle, [data-ad-slot], [data-ad-client]',
+  '.related-posts, .related-articles, .related-stories, .recommended-posts, .recommended-articles, .more-stories, .read-more-links',
+  '.cookie-banner, .cookie-consent, .subscribe-banner, .newsletter-signup, .social-share, .share-buttons',
+  '#comments, .comments-area, .comment-list, .comment-form, #disqus_thread'
+].join(', ');
+
+function getWebpageTextLength(node) {
+  return node.textContent.replace(/\s/g, '').length;
+}
+
+function getWebpageLinkLength(node) {
+  return Array.from(node.querySelectorAll('a[href]'))
+    .reduce((length, link) => length + getWebpageTextLength(link), 0);
+}
+
+function selectWebpageContent(body) {
+  const mainNodes = body.querySelectorAll('main, [role="main"]');
+  const main = mainNodes.length === 1 ? mainNodes[0] : null;
+  const scope = main && (getWebpageTextLength(main) || main.querySelector('img[src]')) ? main : body;
+  const articleSelector = 'article, [role="article"], [itemprop~="articleBody"], .article-body, .entry-content, .post-content';
+  const articles = Array.from(scope.querySelectorAll(articleSelector))
+    .filter(article => !scope.contains(article.parentElement.closest(articleSelector)));
+  if (articles.length > 1) return scope;
+
+  // Attribute prose to its enclosing blocks so multi-section articles stay together.
+  const proseByContainer = new Map();
+  let totalProse = 0;
+  let proseBlocks = 0;
+  scope.querySelectorAll('p, pre').forEach(block => {
+    const length = getWebpageTextLength(block) - getWebpageLinkLength(block);
+    if (length < 40) return;
+    totalProse += length;
+    proseBlocks++;
+    for (let parent = block.parentElement; parent !== scope; parent = parent.parentElement) {
+      proseByContainer.set(parent, (proseByContainer.get(parent) || 0) + length);
+    }
+  });
+
+  const article = articles[0];
+  if (article && (getWebpageTextLength(article) || article.querySelector('img[src]'))
+      && (!totalProse || (proseByContainer.get(article) || 0) >= totalProse * 0.7)) {
+    return article;
+  }
+
+  if (scope !== body || totalProse < (proseBlocks > 1 ? 120 : 220)) return scope;
+
+  // On an unmarked page, narrow only when one block contains most of the prose.
+  for (const [candidate, prose] of proseByContainer) {
+    if (prose < totalProse * 0.8 || !candidate.matches('div, section, td, article, [role="article"]')) continue;
+    if (getWebpageLinkLength(candidate) <= getWebpageTextLength(candidate) * 0.3) return candidate;
+  }
+  return scope;
+}
+
 function extractGenericWebpage(doc) {
-  const clone = (doc.body || doc).cloneNode(true);
-  clone.querySelectorAll('script, style, nav, header, footer, aside, form, button, input, textarea, noscript, iframe, svg, audio, video').forEach(el => el.remove());
-  const html = postProcess(renderGenericNodeTree(clone, new Set(), { boldClass: null, treatDisplayBlockDiv: true, keepImages: true }), false);
+  const clone = doc.body.cloneNode(true);
+  clone.querySelectorAll(WEBPAGE_NOISE).forEach(el => el.remove());
+  clone.querySelectorAll(':scope > header').forEach(header => header.remove());
+  const content = selectWebpageContent(clone);
+  const html = postProcess(renderGenericNodeTree(content, new Set(), { boldClass: null, treatDisplayBlockDiv: true, keepImages: true }), false);
   return html.trim() ? [{ role: 'model', html, plain: html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() }] : [];
 }
 
