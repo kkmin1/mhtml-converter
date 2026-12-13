@@ -1,0 +1,9 @@
+{
+  "name": "mhtml-converter-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Node-side runner for mhtml-converter-core.js (bot integration). Browser tool itself needs no build step.",
+  "dependencies": {
+    "linkedom": "^0.18.12"
+  }
+}
