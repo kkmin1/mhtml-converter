@@ -316,11 +316,15 @@ function extractAssetsFromParts(parts) {
   let svgCounter = 0;
   let imgCounter = 0;
 
-  parts.forEach((part, index) => {
-    if (!part.contentType.startsWith('image/')) return;
+  parts.forEach(part => {
+    const declaredMime = mimeOnly(part.contentType);
+    const isUntypedJpeg = declaredMime === 'application/octet-stream'
+      && part.bytes[0] === 0xff && part.bytes[1] === 0xd8 && part.bytes[2] === 0xff;
+    const mime = isUntypedJpeg ? 'image/jpeg' : declaredMime;
+    if (!mime.startsWith('image/')) return;
     const location = part.headers['content-location'] || '';
     const contentId = stripAngleBrackets((part.headers['content-id'] || '').trim());
-    const ext = extensionFromMime(part.contentType, location) || 'bin';
+    const ext = extensionFromMime(mime, location) || 'bin';
     
     let stem = '';
     if (ext === 'svg') {
@@ -330,19 +334,22 @@ function extractAssetsFromParts(parts) {
     }
     
     const filename = uniqueName(`${stem}.${ext}`, usedNames);
-    const asset = { filename, relPath: `media/${filename}`, mime: mimeOnly(part.contentType), bytes: part.bytes };
+    const asset = { filename, relPath: `media/${filename}`, mime, bytes: part.bytes };
     map.set(filename, asset);
-    collectAssetKeys(location, contentId, filename).forEach(key => map.set(key, asset));
+    collectAssetKeys(location, contentId, filename, isUntypedJpeg).forEach(key => map.set(key, asset));
   });
 
   return map;
 }
 
-function collectAssetKeys(location, contentId, filename) {
+function collectAssetKeys(location, contentId, filename, exactLocationOnly = false) {
   const keys = new Set([filename]);
   if (location) {
     keys.add(location);
     keys.add(decodeURIComponentSafe(location));
+  }
+  // Query-based image URLs can share a path while pointing to different files.
+  if (location && !exactLocationOnly) {
     keys.add(location.replace(/^\.?\//, ''));
     try {
       const url = new URL(location, 'https://mhtml.local/');
@@ -681,6 +688,7 @@ async function saveAsZip(exportData) {
 
 function buildZipBlob(files) {
   // Minimal ZIP builder (store method, no compression)
+  const utf8FilenameFlag = 1 << 11;
   const localHeaders = [];
   const centralHeaders = [];
   let offset = 0;
@@ -695,7 +703,7 @@ function buildZipBlob(files) {
     const lv = new DataView(local.buffer);
     lv.setUint32(0, 0x04034b50, true);   // signature
     lv.setUint16(4, 20, true);            // version needed
-    lv.setUint16(6, 0, true);             // flags
+    lv.setUint16(6, utf8FilenameFlag, true); // flags
     lv.setUint16(8, 0, true);             // compression (store)
     lv.setUint16(10, 0, true);            // mod time
     lv.setUint16(12, 0, true);            // mod date
@@ -714,7 +722,7 @@ function buildZipBlob(files) {
     cv.setUint32(0, 0x02014b50, true);    // signature
     cv.setUint16(4, 20, true);            // version made by
     cv.setUint16(6, 20, true);            // version needed
-    cv.setUint16(8, 0, true);             // flags
+    cv.setUint16(8, utf8FilenameFlag, true); // flags
     cv.setUint16(10, 0, true);            // compression
     cv.setUint16(12, 0, true);            // mod time
     cv.setUint16(14, 0, true);            // mod date
