@@ -823,13 +823,19 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
+const DCINSIDE_BODY = '.gallview_contents .writing_view_box .write_div';
+
 function detectPlatform(doc) {
+  if (doc.querySelector('.gallview_head .title_subject') && doc.querySelector(DCINSIDE_BODY)) {
+    return { id: 'dcinside', label: '디시인사이드', isBoard: true, extract: extractDcinside };
+  }
+
   return [
     { id: 'gpt', label: 'ChatGPT', extract: extractChatGPT, score: doc.querySelectorAll('[data-message-author-role]').length * 5 + doc.querySelectorAll('.markdown').length },
     { id: 'gemini', label: 'Gemini', extract: extractGemini, score: doc.querySelectorAll('user-query').length * 5 + doc.querySelectorAll('message-content').length * 4 + doc.querySelectorAll('[data-math]').length },
     { id: 'grok', label: 'Grok', extract: extractGrok, score: scoreGrokDocument(doc) },
     { id: 'deepseek', label: 'DeepSeek', extract: extractDeepSeek, score: scoreDeepSeekDocument(doc) },
-    { id: 'pgr21', label: 'PGR21', extract: extractPgr21, score: scorePgr21Document(doc) },
+    { id: 'pgr21', label: 'PGR21', isBoard: true, extract: extractPgr21, score: scorePgr21Document(doc) },
     { id: 'webpage', label: '일반 웹페이지', extract: extractGenericWebpage, score: 1 }
   ].sort((a, b) => b.score - a.score)[0];
 }
@@ -1008,6 +1014,42 @@ function extractPgr21(doc) {
     pushTurn(turns, seen, 'model', [`<p class="pgr21-meta">총 ${comments.length}개</p>`, ...rows].join('\n'));
   }
 
+  return turns;
+}
+
+function extractDcinside(doc) {
+  const article = doc.querySelector(DCINSIDE_BODY).cloneNode(true);
+  article.querySelectorAll('iframe, .imgnum, [data-dcads-anchor], [data-pw-slot]').forEach(el => el.remove());
+  sanitizeChatNode(article);
+  const options = { boldClass: null, treatDisplayBlockDiv: true, keepImages: true };
+  const body = postProcess(renderGenericNodeTree(article, new Set(), options), false);
+
+  const turns = [];
+  if (body) turns.push({ role: 'user', html: body });
+
+  const comments = [];
+  doc.querySelectorAll('.comment_box .cmt_list :is(.cmt_info, .reply_info) > .addbox').forEach(row => {
+    const content = row.querySelector('.cmt_txtbox');
+    if (!content) return;
+
+    const clone = content.cloneNode(true);
+    clone.querySelectorAll('.coment_dccon_info').forEach(el => el.remove());
+    sanitizeChatNode(clone);
+    const rendered = postProcess(renderGenericNodeTree(clone, new Set(), options), false);
+    const stickerAlt = content.querySelector('.written_dccon[alt]')?.getAttribute('alt')?.trim();
+    const comment = rendered || (stickerAlt && '<p>' + escHtml(stickerAlt) + '</p>');
+    if (!comment) return;
+
+    const author = row.querySelector('.cmt_nickbox .gall_writer')?.getAttribute('data-nick')?.trim();
+    const time = row.parentElement.querySelector('.date_time')?.textContent.trim();
+    const meta = [author && '<b>' + escHtml(author) + '</b>', time && escHtml(time)].filter(Boolean).join(' · ');
+    const entry = (meta ? '<p>' + meta + '</p>' : '') + comment;
+    comments.push(row.parentElement.classList.contains('reply_info')
+      ? '<blockquote class="dcinside-reply">' + entry + '</blockquote>'
+      : '<div>' + entry + '</div>');
+  });
+
+  if (comments.length) turns.push({ role: 'model', html: comments.join('\n') });
   return turns;
 }
 
@@ -1245,8 +1287,8 @@ function cleanTitle(title) {
 
 function buildHtml(title, turns, source) {
   const isWebpage = source.id === 'webpage';
-  const isPgr21 = source.id === 'pgr21';
-  const isWide = isWebpage || isPgr21;
+  const isBoard = source.isBoard;
+  const isWide = isWebpage || isBoard;
   const style = `
 * { box-sizing:border-box; margin:0; padding:0; }
 body { font-family:-apple-system,BlinkMacSystemFont,"Noto Sans KR","Segoe UI",sans-serif; background:#f0f2f5; color:#111; padding:30px 16px; line-height:1.8; font-size:15.5px; }
@@ -1261,6 +1303,7 @@ body { font-family:-apple-system,BlinkMacSystemFont,"Noto Sans KR","Segoe UI",sa
 .user .bubble { background:#dbeafe; border-bottom-right-radius:4px; border:1px solid #bfdbfe; color:#1e3a5f; }
 .bubble p { margin:0 0 12px; }
 .bubble p:last-child { margin-bottom:0; }
+.bubble .dcinside-reply { margin-left:16px; padding-left:12px; border-left:2px solid #dbeafe; }
 .bubble img.content-image { display:block; width:100%; max-width:520px; height:auto; max-height:70vh; margin:10px auto; border-radius:10px; object-fit:contain; }
 .bubble h3 { font-size:1.05em; font-weight:700; color:#111; margin:20px 0 8px; border-left:3px solid #6366f1; padding-left:10px; }
 .bubble ul,.bubble ol { margin:8px 0 8px 24px; }
@@ -1277,7 +1320,7 @@ body { font-family:-apple-system,BlinkMacSystemFont,"Noto Sans KR","Segoe UI",sa
 `;
   const mathjaxConf = `window.MathJax={tex:{inlineMath:[['$','$'],['\\\\(','\\\\)']],displayMath:[['$$','$$']],processEscapes:true},options:{skipHtmlTags:['script','noscript','style','textarea','pre']}};`;
   const rows = turns.map(t => {
-    const avatar = t.role === 'user' ? (isPgr21 ? '글' : 'U') : (isWebpage ? 'WEB' : (isPgr21 ? '댓글' : 'AI'));
+    const avatar = t.role === 'user' ? (isBoard ? '글' : 'U') : (isWebpage ? 'WEB' : (isBoard ? '댓글' : 'AI'));
     return `<div class="turn ${t.role}"><div class="avatar">${avatar}</div><div class="bubble">${t.html}</div></div>`;
   }).join('');
   return `<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>${escHtml(title)}</title><script>${mathjaxConf}<\/script><script src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml.js" defer><\/script><style>${style}</style></head><body><div class="container">${rows}</div></body></html>`;
@@ -1286,10 +1329,10 @@ body { font-family:-apple-system,BlinkMacSystemFont,"Noto Sans KR","Segoe UI",sa
 function buildMarkdown(title, turns, source) {
   const lines = [`# ${title}`, ''];
   const isWebpage = source && source.id === 'webpage';
-  const isPgr21 = source && source.id === 'pgr21';
+  const isBoard = source?.isBoard;
   turns.forEach(t => {
     if (!isWebpage) {
-      const heading = isPgr21 ? (t.role === 'user' ? '본문' : '댓글') : (t.role === 'user' ? '질문' : '답변');
+      const heading = isBoard ? (t.role === 'user' ? '본문' : '댓글') : (t.role === 'user' ? '질문' : '답변');
       lines.push(`## ${heading}`);
       lines.push('');
     }
@@ -1310,11 +1353,11 @@ function buildMarkdownExport(title, turns, source, assets, svgAssets = []) {
 
 function buildTxt(turns, source) {
   const isWebpage = source && source.id === 'webpage';
-  const isPgr21 = source && source.id === 'pgr21';
+  const isBoard = source?.isBoard;
   return turns.map(t => {
     const body = htmlToMarkdown(t.html).replace(/[*#`|!]/g, '');
     if (isWebpage) return body;
-    const label = isPgr21 ? (t.role === 'user' ? '본문' : '댓글') : (t.role === 'user' ? 'User' : 'AI');
+    const label = isBoard ? (t.role === 'user' ? '본문' : '댓글') : (t.role === 'user' ? 'User' : 'AI');
     return `[${label}]\n${body}`;
   }).join('\n\n');
 }
